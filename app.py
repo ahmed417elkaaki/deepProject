@@ -7,66 +7,124 @@ import torch.nn as nn
 from PIL import Image, ImageOps
 from torchvision import transforms
 
-st.set_page_config(page_title="FaunaScan | Animal Presence", page_icon="🐾", layout="wide")
-MODEL_PATH = Path(__file__).parent / "animal_presence_cnn.pth"
+# ------------------------------------------------------------
+# FaunaScan — Animal Presence Detection
+# Compatible with animal_presence_cnn.pth in this project ZIP.
+# The checkpoint is a binary classifier:
+#   0 = No animal
+#   1 = Animal
+# ------------------------------------------------------------
+
+st.set_page_config(
+    page_title="FaunaScan | Animal Presence",
+    page_icon="🐾",
+    layout="wide",
+)
+
+MODEL_PATH = Path(__file__).resolve().parent / "animal_presence_cnn.pth"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-MEAN, STD = (0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)
+
+MEAN = (0.4914, 0.4822, 0.4465)
+STD = (0.2470, 0.2435, 0.2616)
+IMAGE_SIZE = 32
+CLASS_NAMES = {0: "No animal", 1: "Animal"}
+
 
 class AnimalCNN(nn.Module):
-    # Keep this architecture identical to the training notebook.
+    """Must match AnimalCNN in Animal_Presence_Detection_CNN.ipynb exactly."""
+
     def __init__(self):
         super().__init__()
         self.features = nn.Sequential(
-            nn.Conv2d(3, 32, 3, padding=1), nn.GroupNorm(8, 32), nn.ReLU(inplace=True),
-            nn.Conv2d(32, 32, 3, padding=1), nn.GroupNorm(8, 32), nn.ReLU(inplace=True),
+            nn.Conv2d(3, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
             nn.MaxPool2d(2),
 
-            nn.Conv2d(32, 64, 3, padding=1), nn.GroupNorm(8, 64), nn.ReLU(inplace=True),
-            nn.Conv2d(64, 64, 3, padding=1), nn.GroupNorm(8, 64), nn.ReLU(inplace=True),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
             nn.MaxPool2d(2),
 
-            nn.Conv2d(64, 128, 3, padding=1), nn.GroupNorm(16, 128), nn.ReLU(inplace=True),
-            nn.Conv2d(128, 128, 3, padding=1), nn.GroupNorm(16, 128), nn.ReLU(inplace=True),
+            nn.Conv2d(64, 128, kernel_size=3, padding=1),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, 128, kernel_size=3, padding=1),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
             nn.MaxPool2d(2),
-            nn.Dropout2d(0.1),
 
-            nn.Conv2d(128, 256, 3, padding=1), nn.GroupNorm(16, 256), nn.ReLU(inplace=True),
+            nn.Conv2d(128, 256, kernel_size=3, padding=1),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
             nn.MaxPool2d(2),
-            nn.Dropout2d(0.15),
         )
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
         self.classifier = nn.Sequential(
-            nn.Flatten(), nn.Linear(256, 128), nn.ReLU(inplace=True),
-            nn.Dropout(0.5), nn.Linear(128, 1)
+            nn.Flatten(),
+            nn.Linear(256, 128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.4),
+            nn.Linear(128, 1),
         )
 
     def forward(self, x):
-        return self.classifier(self.pool(self.features(x))).squeeze(1)
+        x = self.features(x)
+        x = self.pool(x)
+        return self.classifier(x).squeeze(1)
+
 
 @st.cache_resource
-def load_model(path, modified_time):
+def load_model(model_path: str, modified_time: float):
+    """Load the raw state_dict supplied in the ZIP."""
     model = AnimalCNN().to(DEVICE)
-    checkpoint = torch.load(path, map_location=DEVICE)
-    state = checkpoint.get("model_state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-    model.load_state_dict(state)
+    checkpoint = torch.load(model_path, map_location=DEVICE)
+
+    # The supplied ZIP contains a raw state_dict. This also accepts the
+    # wrapped checkpoint format used by the notebook's save cell.
+    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        state_dict = checkpoint["model_state_dict"]
+    else:
+        state_dict = checkpoint
+
+    model.load_state_dict(state_dict, strict=True)
     model.eval()
     return model
 
+
 preprocess = transforms.Compose([
-    transforms.Resize(32),
-    transforms.CenterCrop(32),
+    transforms.Resize(IMAGE_SIZE),
+    transforms.CenterCrop(IMAGE_SIZE),
     transforms.ToTensor(),
     transforms.Normalize(MEAN, STD),
 ])
 
-def classify(image, model):
+
+def classify(image: Image.Image, model: nn.Module):
     image = ImageOps.exif_transpose(image).convert("RGB")
-    x = preprocess(image).unsqueeze(0).to(DEVICE)
+    tensor = preprocess(image).unsqueeze(0).to(DEVICE)
+
     with torch.inference_mode():
-        p_animal = torch.sigmoid(model(x)).item()
-    label = int(p_animal >= 0.5)
-    confidence = p_animal if label else 1 - p_animal
-    return label, p_animal, confidence
+        logit = model(tensor)
+        animal_probability = torch.sigmoid(logit).item()
+
+    predicted_class = 1 if animal_probability >= 0.5 else 0
+    confidence = (
+        animal_probability if predicted_class == 1
+        else 1.0 - animal_probability
+    )
+    return predicted_class, animal_probability, confidence
+
+
+# ------------------------------------------------------------
+# Styling
+# ------------------------------------------------------------
 
 st.markdown("""
 <style>
@@ -87,19 +145,29 @@ div[data-testid="stFileUploader"] section {background:#142238;border:1px dashed 
 </style>
 """, unsafe_allow_html=True)
 
+
+# ------------------------------------------------------------
+# Sidebar
+# ------------------------------------------------------------
+
 with st.sidebar:
     st.markdown("## 🐾 FaunaScan")
     st.caption("Animal presence classification")
     st.divider()
     st.markdown("### About this model")
-    st.write("A custom convolutional neural network for binary image classification.")
+    st.write("A custom CNN trained for binary image classification.")
     st.markdown("**Class 1:** Animal")
     st.markdown("**Class 0:** No animal")
     st.divider()
-    st.caption("Input: 32 × 32 RGB")
-    st.caption("Architecture: 4 convolutional blocks (from scratch)")
+    st.caption(f"Input: {IMAGE_SIZE} × {IMAGE_SIZE} RGB")
+    st.caption("Architecture: Conv-BatchNorm CNN")
     st.caption(f"Runtime: {'GPU' if DEVICE.type == 'cuda' else 'CPU'}")
     st.caption("Academic demonstration · Not safety-critical")
+
+
+# ------------------------------------------------------------
+# Main interface
+# ------------------------------------------------------------
 
 st.markdown("""
 <div class="hero">
@@ -111,56 +179,120 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 upload_col, result_col = st.columns([1.05, .95], gap="large")
+
 with upload_col:
     st.markdown("### 01 · Upload an image")
-    st.markdown('<p class="muted">Choose a JPG, JPEG, or PNG image.</p>', unsafe_allow_html=True)
-    uploaded = st.file_uploader("Upload image", type=["jpg", "jpeg", "png"], label_visibility="collapsed")
+    st.markdown(
+        '<p class="muted">Choose a JPG, JPEG, or PNG image.</p>',
+        unsafe_allow_html=True,
+    )
+    uploaded = st.file_uploader(
+        "Upload image",
+        type=["jpg", "jpeg", "png"],
+        label_visibility="collapsed",
+    )
+
     image = None
-    if uploaded:
+    if uploaded is not None:
         try:
-            image = ImageOps.exif_transpose(Image.open(io.BytesIO(uploaded.getvalue()))).convert("RGB")
-            st.image(image, caption=f"Uploaded image · {image.width} × {image.height}", use_container_width=True)
+            image = ImageOps.exif_transpose(
+                Image.open(io.BytesIO(uploaded.getvalue()))
+            ).convert("RGB")
+            st.image(
+                image,
+                caption=f"Uploaded image · {image.width} × {image.height}",
+                use_container_width=True,
+            )
         except Exception:
             st.error("We couldn't read that image. Please upload another JPG or PNG.")
 
 with result_col:
     st.markdown("### 02 · Classification")
-    if not MODEL_PATH.exists():
-        st.markdown('<div class="panel"><h3>Model not connected yet</h3><p class="muted">Add <code>animal_presence_cnn.pth</code> beside <code>app.py</code>. Generate it by running the notebook save-model cell.</p></div>', unsafe_allow_html=True)
-        st.info("The interface is ready; the trained weights are needed to make predictions.")
+
+    if not MODEL_PATH.is_file():
+        st.markdown(
+            '<div class="panel"><h3>Model file not found</h3>'
+            '<p class="muted">Place <code>animal_presence_cnn.pth</code> '
+            'in the same folder as <code>app.py</code>.</p></div>',
+            unsafe_allow_html=True,
+        )
     elif image is None:
-        st.markdown('<div class="panel"><h3>Waiting for an image</h3><p class="muted">Upload a photo to begin.</p></div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="panel"><h3>Waiting for an image</h3>'
+            '<p class="muted">Upload a photo to begin.</p></div>',
+            unsafe_allow_html=True,
+        )
     elif st.button("✨  Analyze image", type="primary", use_container_width=True):
         try:
             with st.spinner("Running image through the CNN..."):
-                model = load_model(str(MODEL_PATH), MODEL_PATH.stat().st_mtime)
-                label, p_animal, confidence = classify(image, model)
-            if label:
-                st.markdown(f'<div class="result-animal"><div class="eyebrow">Prediction · Class 1</div><div class="result-title">🐾 Animal detected</div><p class="muted">Animal probability: {p_animal:.1%}</p></div>', unsafe_allow_html=True)
+                model = load_model(
+                    str(MODEL_PATH),
+                    MODEL_PATH.stat().st_mtime,
+                )
+                predicted_class, p_animal, confidence = classify(image, model)
+
+            if predicted_class == 1:
+                st.markdown(
+                    f'<div class="result-animal">'
+                    f'<div class="eyebrow">Prediction · Class 1</div>'
+                    f'<div class="result-title">🐾 Animal detected</div>'
+                    f'<p class="muted">Animal probability: {p_animal:.1%}</p>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
             else:
-                st.markdown(f'<div class="result-empty"><div class="eyebrow">Prediction · Class 0</div><div class="result-title">🌿 No animal detected</div><p class="muted">Animal probability: {p_animal:.1%}</p></div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="result-empty">'
+                    f'<div class="eyebrow">Prediction · Class 0</div>'
+                    f'<div class="result-title">🌿 No animal detected</div>'
+                    f'<p class="muted">Animal probability: {p_animal:.1%}</p>'
+                    f'</div>',
+                    unsafe_allow_html=True,
+                )
+
             st.markdown("#### Confidence in predicted class")
             st.progress(float(confidence))
             st.metric("Predicted-class confidence", f"{confidence:.1%}")
+
             if 0.35 <= p_animal <= 0.65:
-                st.warning("Borderline probability (close to 50%). Treat this prediction with caution.")
+                st.warning(
+                    "Borderline probability (close to 50%). "
+                    "Treat this prediction with caution."
+                )
+
             with st.expander("Probability breakdown"):
                 st.write(f"Animal: **{p_animal:.1%}**")
-                st.write(f"No animal: **{1-p_animal:.1%}**")
-                st.caption("Decision threshold: 50%. Confidence is not a guarantee of correctness.")
+                st.write(f"No animal: **{1.0 - p_animal:.1%}**")
+                st.caption(
+                    "Decision threshold: 50%. Confidence is not a guarantee "
+                    "of correctness."
+                )
+
         except Exception as exc:
-            st.error("Prediction failed. Confirm the checkpoint matches the notebook architecture.")
+            st.error("Prediction failed while loading or running the model.")
             st.exception(exc)
+
 
 st.divider()
 st.markdown("### How it works")
 a, b, c = st.columns(3)
-for col, n, title, desc in [
+
+for col, number, title, description in [
     (a, "01", "Upload", "Select an image from your device."),
-    (b, "02", "Preprocess", "Resize to 32 × 32 and normalize."),
-    (c, "03", "Predict", "CNN output is converted to a probability using sigmoid."),
+    (b, "02", "Preprocess", "Resize to 32 × 32 and apply CIFAR normalization."),
+    (c, "03", "Predict", "The CNN logit is converted into a probability using sigmoid."),
 ]:
     with col:
-        st.markdown(f'<div class="panel"><div class="eyebrow">Step {n}</div><h4>{title}</h4><p class="muted">{desc}</p></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="panel"><div class="eyebrow">Step {number}</div>'
+            f'<h4>{title}</h4><p class="muted">{description}</p></div>',
+            unsafe_allow_html=True,
+        )
 
-st.caption("Model limitation: trained from scratch on 32×32 images from CIFAR-10, CIFAR-100 (including humans, everyday objects, scenes, and 45 animal species), and synthetic UI screens. High-resolution or unfamiliar real-world images may still have errors.")
+st.caption(
+    "Model limitation: this checkpoint performs binary animal-presence "
+    "classification; it does not identify animal species. It was trained "
+    "on 32×32 images from CIFAR-10, CIFAR-100, and synthetic UI screens. "
+    "Predictions on high-resolution or unfamiliar real-world images may "
+    "be unreliable."
+)
